@@ -355,7 +355,7 @@ def test_wrapper_extraction():
     """Unit test the _extract_tool_calls_from_text method directly."""
     from agno_fastomop.models.medgemma_ollama import MedGemmaOllama
 
-    model = MedGemmaOllama(id="medgemma-tools:27b")
+    model = MedGemmaOllama(id="medgemma-tools:omop")
 
     test_cases = [
         # (name, input_text, expected_tool_name)
@@ -445,7 +445,7 @@ async def main():
     print("INTEGRATION TESTS: Agno Agent + MedGemmaOllama")
     print("=" * 60)
     print("\nCreating MedGemmaOllama model...")
-    model = MedGemmaOllama(id="medgemma-tools:27b")
+    model = MedGemmaOllama(id="medgemma-tools:omop")
     print(f"Model: {model.id}")
     print()
 

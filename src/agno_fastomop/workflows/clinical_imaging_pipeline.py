@@ -5,8 +5,13 @@ Clinical Imaging Pipeline Workflow
 Fetches images from HPC using local_path from the DB step and passes them to the imaging agent.
 """
 
+import asyncio
 import csv
 import io
+import json
+import os
+import re
+import traceback
 from typing import List
 
 from agno.workflow import Workflow, Step
@@ -122,56 +127,203 @@ def image_fetch_step(step_input: StepInput) -> StepOutput:
     )
 
 
-def make_delegate_to_imaging_with_images_tool(imaging_agent):
+def make_delegate_to_imaging_with_images_tool(imaging_agent, mcp_tools=None):
     """
-    Build a Team tool that delegates to the Clinical Imaging Agent with images
-    fetched from HPC using local_path from the DB agent output.
+    Build a Team tool that deterministically fetches images and delegates to the imaging agent.
 
-    Use this tool (instead of delegate_task_to_member) when the team delegates
-    to the Clinical Imaging Agent so that images are actually fetched and passed.
+    Instead of parsing local_path from the DB agent's prose output (which is error-prone
+    due to model hallucination/truncation of hex DICOM IDs), this tool accepts structured IDs
+    (subject_id, study_id, image_source_value) and runs a deterministic SQL query to get
+    the exact local_path from image_occurrence.
+
+    Args:
+        imaging_agent: The Clinical Imaging Agent instance.
+        mcp_tools: Shared MCPTools connection for running deterministic SQL queries.
     """
 
-    def delegate_to_imaging_with_images(task: str, db_results: str) -> str:
-        """Fetch images from HPC using db_results (DB agent output) and run imaging agent with them."""
-        paths = parse_local_paths_from_db_content(db_results or "")
-        images = []
-        errors = []
-        for remote_path in paths:
-            try:
-                img = fetch_hpc_image(remote_path=remote_path)
-                images.append(img)
-            except Exception as e:
-                errors.append(f"{remote_path}: {e}")
-        # Run imaging agent with task and fetched images
-        response = imaging_agent.run(
-            input=task,
-            images=images if images else None,
+    def _get_schema():
+        return os.getenv("CDM_SCHEMA", "omop_gold")
+
+    def _build_image_query(schema, subject_id, study_id=None, image_source_value=None):
+        """Build deterministic SQL query for local_path lookup.
+        Handles both subject_id and person_id (hashed, >10 digits)."""
+        try:
+            is_likely_person_id = int(subject_id) > 10_000_000_000
+        except (ValueError, TypeError):
+            is_likely_person_id = False
+
+        if is_likely_person_id:
+            id_condition = f"(io.subject_id = '{subject_id}' OR io.person_id = {subject_id})"
+        else:
+            id_condition = f"io.subject_id = '{subject_id}'"
+
+        conditions = [id_condition]
+        if study_id:
+            conditions.append(f"io.study_id = '{study_id}'")
+        if image_source_value:
+            conditions.append(f"io.image_source_value = '{image_source_value}'")
+        where = " AND ".join(conditions)
+        return (
+            f"SELECT io.local_path, io.image_occurrence_id, io.image_occurrence_date, "
+            f"io.image_source_value, io.view_position, io.anatomic_site_source_value, "
+            f"io.subject_id, io.person_id "
+            f"FROM {schema}.image_occurrence io "
+            f"WHERE {where} "
+            f"AND io.anatomic_site_source_value ILIKE '%CHEST%' "
+            f"LIMIT {MAX_IMAGES_TO_FETCH}"
         )
-        content = (response.content or "").strip()
-        if errors and content:
-            content += "\n\n(Note: some images could not be fetched: " + "; ".join(errors[:3]) + ")"
+
+    async def _run_query_via_mcp(query):
+        """Execute a SQL query via the shared MCP connection."""
+        if mcp_tools is None:
+            raise RuntimeError("No MCP connection available for deterministic image query")
+        session = mcp_tools.session
+        if session is None:
+            raise RuntimeError("MCP session is not initialized")
+        result = await session.call_tool("Select_Query", {"query": query})
+        # Extract text content from MCP CallToolResult
+        if hasattr(result, "content") and result.content:
+            if isinstance(result.content, list) and len(result.content) > 0:
+                item = result.content[0]
+                if hasattr(item, "text"):
+                    return item.text
+                elif isinstance(item, dict) and "text" in item:
+                    return item["text"]
+        if isinstance(result, str):
+            return result
+        return str(result)
+
+    # Capture the main event loop at factory time (when uvicorn is running)
+    try:
+        _main_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _main_loop = None
+
+    def _parse_paths_from_csv(csv_text):
+        """Parse local_path from deterministic CSV query result."""
+        paths = []
+        lines = csv_text.strip().split("\n")
+        if len(lines) < 2:
+            return paths
+        header = [c.strip().lower() for c in lines[0].split(",")]
+        if "local_path" not in header:
+            return paths
+        col_idx = header.index("local_path")
+        for line in lines[1:]:
+            cols = line.split(",")
+            if col_idx < len(cols):
+                path = cols[col_idx].strip().strip('"').strip("'")
+                if path.startswith("/"):
+                    paths.append(path)
+        return paths[:MAX_IMAGES_TO_FETCH]
+
+    def delegate_to_imaging_with_images(
+        task: str,
+        subject_id: str,
+        study_id: str = None,
+        image_source_value: str = None,
+        db_results: str = "",
+    ) -> str:
+        """Deterministically fetch images by ID lookup, then run imaging agent."""
+        print(f"[ImagingDelegation] subject_id={subject_id}, study_id={study_id}, "
+              f"image_source_value={image_source_value}")
+        print(f"[ImagingDelegation] task={len(task)} chars, db_results={len(db_results or '')} chars")
+
+        # Step 1: Deterministic SQL lookup for local_path
+        schema = _get_schema()
+        query = _build_image_query(schema, subject_id, study_id, image_source_value)
+        print(f"[ImagingDelegation] Deterministic query: {query}")
+
+        paths = []
+        try:
+            # Run async MCP query from sync context (tool called from agno worker thread)
+            import concurrent.futures
+            if _main_loop is not None and _main_loop.is_running():
+                # Schedule coroutine on the main uvicorn event loop from this worker thread
+                future = asyncio.run_coroutine_threadsafe(_run_query_via_mcp(query), _main_loop)
+                csv_result = future.result(timeout=120)
+            else:
+                # No main loop captured — try asyncio.run as last resort
+                csv_result = asyncio.run(_run_query_via_mcp(query))
+
+            print(f"[ImagingDelegation] Query result: {csv_result[:500]}")
+            paths = _parse_paths_from_csv(csv_result)
+        except Exception as e:
+            print(f"[ImagingDelegation] Deterministic query failed: {e}")
+            traceback.print_exc()
+
+        # Fallback: parse paths from db_results (old behavior)
+        if not paths and db_results:
+            print("[ImagingDelegation] Falling back to db_results path parsing")
+            paths = parse_local_paths_from_db_content(db_results)
+
+        print(f"[ImagingDelegation] Resolved {len(paths)} path(s): {paths[:5]}")
+
+        # Step 2: Fetch images from HPC
+        images, errors = [], []
+        for p in paths:
+            try:
+                img = fetch_hpc_image(remote_path=p)
+                images.append(img)
+                print(f"[ImagingDelegation] Fetched {p} ({len(img.content)} bytes)")
+            except Exception as e:
+                errors.append(f"{p}: {e}")
+                print(f"[ImagingDelegation] Failed {p}: {e}")
+                traceback.print_exc()
+
+        # Step 3: Run imaging agent — include db_results as clinical context
+        agent_input = task
+        if db_results:
+            agent_input = f"{task}\n\n--- Clinical Context (from database) ---\n{db_results}"
+        print(f"[ImagingDelegation] Running imaging agent with {len(images)} image(s), input={len(agent_input)} chars...")
+        try:
+            resp = imaging_agent.run(input=agent_input, images=images or None)
+            content = (resp.content or "").strip()
+            print(f"[ImagingDelegation] Done, {len(content)} chars returned")
+        except Exception as e:
+            print(f"[ImagingDelegation] Imaging agent error: {e}")
+            traceback.print_exc()
+            return f"Imaging analysis failed: {e}"
+
+        if errors:
+            content += "\n\n(Image fetch errors: " + "; ".join(errors[:3]) + ")"
         return content
 
     return Function(
         name="delegate_to_imaging_with_images",
         description=(
-            "Delegate to the Clinical Imaging Agent with images fetched from HPC. "
-            "Use this (instead of delegate_task_to_member) when delegating to the Clinical Imaging Agent: "
-            "pass the full Database agent output as db_results so images can be fetched from local_path and analyzed."
+            "Delegate to the Clinical Imaging Agent with images fetched deterministically. "
+            "Use this instead of delegate_task_to_member for the imaging agent. "
+            "Pass subject_id (patient ID), and optionally study_id and image_source_value (DICOM ID) "
+            "to deterministically look up the exact image path from the database. "
+            "Also pass db_results with the Database agent output for clinical context "
+            "(CheXpert labels, radiology notes, etc)."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "Clear description of the task for the Clinical Imaging Agent (include user question and what to analyze).",
+                    "description": "Task description for the imaging agent (include the clinical question).",
+                },
+                "subject_id": {
+                    "type": "string",
+                    "description": "The subject_id (patient ID) to look up images for.",
+                },
+                "study_id": {
+                    "type": "string",
+                    "description": "The study_id to filter to a specific imaging study (optional).",
+                },
+                "image_source_value": {
+                    "type": "string",
+                    "description": "The image_source_value / DICOM ID for a specific image (optional).",
                 },
                 "db_results": {
                     "type": "string",
-                    "description": "Full text output from the OMOP Database Agent (must include image_occurrence/local_path data).",
+                    "description": "Full Database agent output for clinical context (CheXpert labels, notes, metadata).",
                 },
             },
-            "required": ["task", "db_results"],
+            "required": ["task", "subject_id"],
         },
         entrypoint=delegate_to_imaging_with_images,
     )

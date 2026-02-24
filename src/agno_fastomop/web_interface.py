@@ -189,7 +189,11 @@ async def initialize():
     print("✓ Compression managers attached (token_limit=8000, tool_limit=6)")
 
     # Tool so the imaging agent receives images fetched from HPC (from DB local_path)
-    delegate_to_imaging_with_images_tool = make_delegate_to_imaging_with_images_tool(_imaging_agent)
+    # Pass shared MCP tools so the deterministic SQL path works for image lookup
+    from agno_fastomop.workflows.omop_workflow import _mcp_tools as shared_mcp_tools
+    delegate_to_imaging_with_images_tool = make_delegate_to_imaging_with_images_tool(
+        _imaging_agent, mcp_tools=shared_mcp_tools
+    )
 
     # Create Clinical Imaging Team: semantic → database → imaging agent pipeline
     # Uses Complex Team pattern (no history, no session summaries) to minimize context for 20B model
@@ -253,6 +257,10 @@ async def initialize():
     }
     if ards_agent_cfg.get("host"):
         ards_model_config["host"] = ards_agent_cfg["host"]
+    if ards_agent_cfg.get("num_ctx"):
+        ards_model_config["num_ctx"] = ards_agent_cfg["num_ctx"]
+    if "reasoning" in ards_agent_cfg:
+        ards_model_config["reasoning"] = ards_agent_cfg["reasoning"]
 
     # Build ARDS-specific Function tools
     classify_ards_tool = make_classify_berlin_ards_tool()
@@ -272,36 +280,41 @@ async def initialize():
         with open(ards_prompt_path, "r") as f:
             ards_instructions = f.read()
 
-    # Compression for ARDS team — gpt-oss:20b (32K context) or gpt-oss:120b (131K context)
+    # Compression for ARDS team
     #
-    # Goal: compress when summarisation *improves* information density, not just to save space.
-    # A 25K oxygenation dump is harder for the orchestrator to extract PaO2/FiO2/PEEP from
-    # than a 1K summary with the key concurrent values. Compression improves signal-to-noise.
+    # Token budget (11-step workflow, ~12 tool interactions):
+    #   System prompt + tool defs: ~3K tokens (fixed)
+    #   Typical per-step result:   300–3000 tokens
+    #   Step 7 (image_occurrence):  ~1K with LIMIT 5
+    #   Typical total:             ~20K tokens
     #
-    # Token budget for the 8-step ARDS workflow:
-    #   System prompt + tool defs:  ~3K tokens (fixed)
-    #   Typical total:             ~11K tokens (fits in 32K with ~20K headroom)
-    #   Worst case:                ~36K tokens (needs compression to fit 32K)
-    #   The one pathological case: Step 3 oxygenation can return 25K tokens if DB agent
-    #   doesn't LIMIT — that single result exceeds what the model can usefully scan anyway.
+    # compress_token_limit=12000: only compress truly massive results (>12K).
+    #   Normal step outputs (300–4K) pass verbatim. With LIMIT 5 on Step 7,
+    #   image_occurrence results stay well under this threshold.
     #
-    # compress_token_limit=5000: per-result threshold for LLM summarisation
-    #   - Typical step outputs (300–3000 tokens): preserved verbatim — model can scan these
-    #   - Large DB results (>5K): summarised to key values — improves extraction accuracy
-    #   - With 32K context and ~3K fixed overhead, this keeps total under 30K even with
-    #     all 8 steps at their compression ceiling
+    # compress_tool_results_limit=12: keep all ~12 tool interactions uncompressed.
+    #   Previous value of 8 caused oldest results to be summarised mid-workflow,
+    #   losing critical IDs (subject_id, local_path) and triggering re-query loops.
     #
-    # compress_tool_results_limit=8: keep 8 most recent tool results uncompressed
-    #   - The 8-step workflow has ~10 tool interactions; oldest 2 (semantic extraction,
-    #     first timing query) get summarised by the time Step 7 runs
-    #   - These oldest results are already embedded in later steps' task strings,
-    #     so summarisation loses nothing the orchestrator still needs
-    #   - With gpt-oss:120b (131K context), raise to 12 for full verbatim retention
+    # compress_tool_call_instructions: custom prompt preserving clinical identifiers
+    #   (subject_id, local_path, measurement values) even when compression triggers.
     ards_compression = CompressionManager(
         model=create_model(ards_model_config),
         compress_tool_results=True,
-        compress_token_limit=5000,
-        compress_tool_results_limit=8,
+        compress_token_limit=8000,
+        compress_tool_results_limit=12,
+        compress_tool_call_instructions=(
+            "You are compressing clinical database query results for ARDS classification.\n\n"
+            "ALWAYS PRESERVE EXACTLY (never drop or abbreviate):\n"
+            "- person_id, subject_id, study_id, image_occurrence_id values\n"
+            "- local_path values (full file paths starting with /)\n"
+            "- All numeric measurement values with units\n"
+            "- All dates\n"
+            "- concept_name and concept_id values\n"
+            "- CheXpert label names and values\n\n"
+            "REMOVE: duplicate rows, empty columns, formatting artifacts.\n"
+            "Output as compact CSV. Never drop local_path or subject_id."
+        ),
     )
 
     _ards_team = Team(
@@ -310,7 +323,6 @@ async def initialize():
         members=_agents,
         tools=[
             classify_ards_tool,
-            classify_ards_batch_tool,
             delegate_to_imaging_with_images_tool,
         ],
         db=shared_db,
@@ -318,7 +330,7 @@ async def initialize():
         enable_user_memories=False,
         add_history_to_context=False,
         num_history_runs=0,
-        share_member_interactions=True,
+        share_member_interactions=False,
         search_session_history=False,
         compress_tool_results=True,
         compression_manager=ards_compression,

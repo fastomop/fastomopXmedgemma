@@ -19,7 +19,7 @@ temperature = 0.0  # Deterministic responses
 [models.providers.ollama]
 provider = "ollama"
 model_id = "gpt-oss:20b"
-num_ctx = 32768  # gpt-oss:20b supports 32K; Ollama defaults to 2-8K without this
+num_ctx = 32768  
 
 [models.providers.ollama_light]
 provider = "ollama"
